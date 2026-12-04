@@ -6,12 +6,14 @@ enum TranscriberError: Error, LocalizedError {
     case unavailable
     case unsupportedLocale(String)
     case empty
+    case unreadableAudio
 
     var errorDescription: String? {
         switch self {
         case .unavailable: String(localized: "On-device transcription isn't available on this Mac.")
         case .unsupportedLocale(let id): String(localized: "On-device transcription doesn't support \(id).")
         case .empty: String(localized: "No speech recognized.")
+        case .unreadableAudio: String(localized: "Couldn't read the audio.")
         }
     }
 }
@@ -40,6 +42,9 @@ actor Transcriber {
         }
 
         let audioFile = try AVAudioFile(forReading: URL(fileURLWithPath: path))
+        guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else {
+            throw TranscriberError.unavailable
+        }
         // Start consuming results before feeding audio, so no result is dropped.
         let collector = Task {
             var segments: [String] = []
@@ -49,7 +54,20 @@ actor Transcriber {
             }
             return segments.joined(separator: " ")
         }
-        let analyzer = try await SpeechAnalyzer(inputAudioFile: audioFile, modules: [transcriber], finishAfterFile: true)
+        // Audio is fed by hand rather than through `SpeechAnalyzer(inputAudioFile:)`: see `AudioFileDecoder`.
+        let analyzer = SpeechAnalyzer(modules: [transcriber])
+        let (input, continuation) = AsyncStream<AnalyzerInput>.makeStream()
+        do {
+            try await analyzer.start(inputSequence: input)
+            try AudioFileDecoder.decode(audioFile, to: format) { continuation.yield(AnalyzerInput(buffer: $0)) }
+            continuation.finish()
+            try await analyzer.finalizeAndFinishThroughEndOfInput()
+        } catch {
+            continuation.finish()
+            await analyzer.cancelAndFinishNow()
+            collector.cancel()
+            throw error
+        }
         let text = try await withTaskCancellationHandler {
             try await collector.value
         } onCancel: {
@@ -82,5 +100,62 @@ actor Transcriber {
         }
         resolvedLocale = (requested, locale)
         return locale
+    }
+}
+
+/// Reads an audio file to its end, converted to the format the analyzer wants.
+///
+/// WhatsApp's Ogg Opus files often declare a little more audio than the decoder can produce (seen: 20 to 150 ms).
+/// Reading that missing tail fails, and `SpeechAnalyzer(inputAudioFile:)` then fails the whole note
+/// ("Foundation._GenericObjCError 0", "com.apple.coreaudio.avfaudio -1"). Here a read that fails within the last
+/// second of the file ends the audio instead.
+enum AudioFileDecoder {
+    static func decode(_ file: AVAudioFile, to format: AVAudioFormat, yield: (AVAudioPCMBuffer) throws -> Void) throws {
+        let source = file.processingFormat
+        let chunk = AVAudioFrameCount(source.sampleRate / 10)
+        let tailTolerance = AVAudioFramePosition(source.sampleRate)
+        let converter: AVAudioConverter?
+        if source == format {
+            converter = nil
+        } else {
+            guard let made = AVAudioConverter(from: source, to: format) else { throw TranscriberError.unreadableAudio }
+            made.primeMethod = .none
+            converter = made
+        }
+
+        while file.framePosition < file.length {
+            try Task.checkCancellation()
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: chunk) else {
+                throw TranscriberError.unreadableAudio
+            }
+            do {
+                try file.read(into: buffer, frameCount: chunk)
+            } catch where file.length - file.framePosition <= tailTolerance {
+                break
+            }
+            guard buffer.frameLength > 0 else { break }
+            try yield(converter.map { try convert(buffer, with: $0) } ?? buffer)
+        }
+    }
+
+    private static func convert(_ buffer: AVAudioPCMBuffer, with converter: AVAudioConverter) throws -> AVAudioPCMBuffer {
+        let ratio = converter.outputFormat.sampleRate / converter.inputFormat.sampleRate
+        let capacity = AVAudioFrameCount((Double(buffer.frameLength) * ratio).rounded(.up))
+        guard let output = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: capacity) else {
+            throw TranscriberError.unreadableAudio
+        }
+        var consumed = false
+        var error: NSError?
+        let status = converter.convert(to: output, error: &error) { _, inputStatus in
+            if consumed {
+                inputStatus.pointee = .noDataNow
+                return nil
+            }
+            consumed = true
+            inputStatus.pointee = .haveData
+            return buffer
+        }
+        if status == .error { throw error ?? TranscriberError.unreadableAudio }
+        return output
     }
 }

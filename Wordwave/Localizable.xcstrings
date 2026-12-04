@@ -143,6 +143,17 @@
         }
       }
     },
+    "Couldn't read the audio.": {
+      "extractionState": "manual",
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Impossibile leggere l'audio."
+          }
+        }
+      }
+    },
     "Diagnostic info": {
       "extractionState": "manual",
       "localizations": {

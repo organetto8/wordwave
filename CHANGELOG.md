@@ -5,6 +5,12 @@ and versions follow [Semantic Versioning](https://semver.org/). How releases are
 
 ## [Unreleased]
 
+### Fixed
+
+- Some voice notes failed with "Foundation._GenericObjCError 0" or "com.apple.coreaudio.avfaudio -1" instead of
+  being transcribed: their Opus file declares a little more audio than it holds, and the missing end is now ignored.
+  Notes that already failed transcribe with **Retry Transcription** in the card's menu.
+
 ## [0.2.0-beta.1] - 2026-11-04
 
 ### Changed
